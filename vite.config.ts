@@ -36,6 +36,20 @@ export default defineConfig(() => {
           if (fs.existsSync(pubManifest)) {
             fs.copyFileSync(pubManifest, distManifest);
           }
+
+          // Inject built Vite JS/CSS/font assets into dist/sw.js so SW precaches all core bundles on install
+          const distSw = path.resolve(__dirname, 'dist/sw.js');
+          const distAssetsDir = path.resolve(__dirname, 'dist/assets');
+          if (fs.existsSync(distSw) && fs.existsSync(distAssetsDir)) {
+            const builtAssets = fs
+              .readdirSync(distAssetsDir)
+              .filter((file) => /\.(js|css|woff2?|png|svg)$/i.test(file))
+              .map((file) => `  ,'/assets/${file}'`)
+              .join('\n');
+            let swContent = fs.readFileSync(distSw, 'utf-8');
+            swContent = swContent.replace('/*__PRECACHE_ASSETS__*/', builtAssets);
+            fs.writeFileSync(distSw, swContent);
+          }
         },
       },
     ],

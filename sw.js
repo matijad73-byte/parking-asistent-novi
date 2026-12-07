@@ -1,5 +1,5 @@
-// Reliable and resilient PWA Service Worker (v11)
-const CACHE_NAME = 'parking-asistent-v11';
+// Offline-First PWA Service Worker (v12)
+const CACHE_NAME = 'parking-asistent-v12';
 
 const MANIFEST_PAYLOAD = {
   "id": "/",
@@ -50,6 +50,7 @@ const STATIC_ASSETS = [
   '/icon.svg',
   '/favicon-32x32.png',
   '/favicon-16x16.png'
+  /*__PRECACHE_ASSETS__*/
 ];
 
 self.addEventListener('install', (event) => {
@@ -59,7 +60,7 @@ self.addEventListener('install', (event) => {
       return Promise.allSettled(
         STATIC_ASSETS.map((url) =>
           fetch(url, { cache: 'no-cache', credentials: 'same-origin' }).then((res) => {
-            if (res && res.ok) {
+            if (res && res.ok && res.status === 200 && !res.redirected) {
               return cache.put(url, res);
             }
           })
@@ -83,10 +84,9 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch listener - meets PWA installability requirements without breaking native browser navigation
+// Cache-First Offline-First fetch strategy with silent background updates
 self.addEventListener('fetch', (event) => {
-  // CRITICAL: Let the browser handle page navigation natively so redirects, cookies, and auth bridges never fail
-  if (event.request.mode === 'navigate') {
+  if (event.request.method !== 'GET') {
     return;
   }
 
@@ -95,41 +95,102 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never intercept Vite dev server internal assets
+  // Never intercept Vite dev server internal source modules
   if (url.pathname.startsWith('/@') || url.pathname.startsWith('/src') || url.pathname.startsWith('/node_modules')) {
     return;
   }
 
-  // Guaranteed clean application/json for /manifest.json (never returns HTML / 404 to browser)
-  if (url.pathname === '/manifest.json' || url.pathname.endsWith('manifest.json')) {
+  // 1. Navigation / App Shell ('/' or '/index.html') -> Cache-First for instant standalone launch
+  if (event.request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(
-      fetch(event.request, { credentials: 'include' })
-        .then((networkRes) => {
-          const contentType = networkRes.headers.get('content-type') || '';
-          if (networkRes.status === 200 && contentType.includes('application/json')) {
-            return networkRes;
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const cachedShell = (await cache.match('/index.html')) || (await cache.match('/'));
+
+        const revalidateShellInBackground = () => {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            return Promise.resolve();
           }
-          // If network returned HTML or redirect or error, return the embedded pristine JSON
-          return new Response(JSON.stringify(MANIFEST_PAYLOAD), {
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-cache, no-store, must-revalidate',
-            },
-          });
-        })
-        .catch(() => {
-          return new Response(JSON.stringify(MANIFEST_PAYLOAD), {
-            headers: {
-              'Content-Type': 'application/json; charset=utf-8',
-              'Cache-Control': 'no-cache, no-store, must-revalidate',
-            },
-          });
-        })
+          return fetch('/index.html', { cache: 'no-cache', credentials: 'same-origin' })
+            .then((networkRes) => {
+              const contentType = networkRes.headers.get('content-type') || '';
+              if (networkRes.ok && networkRes.status === 200 && !networkRes.redirected && contentType.includes('text/html')) {
+                return Promise.all([
+                  cache.put('/index.html', networkRes.clone()),
+                  cache.put('/', networkRes),
+                ]);
+              }
+            })
+            .catch(() => {});
+        };
+
+        if (cachedShell) {
+          // Serve local cached app shell instantaneously; check updates silently in background
+          event.waitUntil(revalidateShellInBackground());
+          return cachedShell;
+        }
+
+        // First-ever visit when cache is empty: fetch and store shell
+        try {
+          const networkRes = await fetch(event.request, { credentials: 'same-origin' });
+          const contentType = networkRes.headers.get('content-type') || '';
+          if (networkRes.ok && networkRes.status === 200 && contentType.includes('text/html')) {
+            await Promise.all([
+              cache.put('/index.html', networkRes.clone()),
+              cache.put('/', networkRes.clone()),
+            ]);
+          }
+          return networkRes;
+        } catch {
+          return new Response(
+            '<!doctype html><html lang="sr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Parking asistent</title></head><body style="background:#07111e;color:#f1f5f9;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:24px;"><div><h2>Parking asistent</h2><p>Povežite se na internet pri prvom pokretanju radi čuvanja lokalne verzije.</p></div></body></html>',
+            { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+          );
+        }
+      })()
     );
     return;
   }
 
-  // Fallback for any legacy icon requests
+  // 2. Web App Manifest -> Cache-First with embedded pristine JSON fallback
+  if (url.pathname === '/manifest.json' || url.pathname.endsWith('manifest.json')) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const cachedManifest = await cache.match('/manifest.json');
+
+        const refreshManifest = () => {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            return Promise.resolve();
+          }
+          return fetch('/manifest.json', { cache: 'no-cache', credentials: 'include' })
+            .then((networkRes) => {
+              const contentType = networkRes.headers.get('content-type') || '';
+              if (networkRes.ok && networkRes.status === 200 && contentType.includes('application/json')) {
+                return cache.put('/manifest.json', networkRes);
+              }
+            })
+            .catch(() => {});
+        };
+
+        if (cachedManifest) {
+          event.waitUntil(refreshManifest());
+          return cachedManifest;
+        }
+
+        event.waitUntil(refreshManifest());
+        return new Response(JSON.stringify(MANIFEST_PAYLOAD), {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          },
+        });
+      })()
+    );
+    return;
+  }
+
+  // 3. Fallback for legacy icon requests
   if (url.pathname.includes('pwa-144') || url.pathname.includes('pwa-96')) {
     event.respondWith(
       caches.match('/icon-192.png').then((res) => res || fetch('/icon-192.png'))
@@ -137,9 +198,54 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first with cache fallback
+  // 4. Cache-First for all core application assets (JS, CSS, icons, fonts, local data)
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = (await cache.match(event.request)) || (await cache.match(url.pathname));
+      const isImmutableHashedAsset = url.pathname.startsWith('/assets/');
+
+      const revalidateAssetInBackground = () => {
+        if (isImmutableHashedAsset) return Promise.resolve();
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          return Promise.resolve();
+        }
+        return fetch(event.request, { credentials: 'same-origin' })
+          .then((networkRes) => {
+            if (!networkRes || !networkRes.ok || networkRes.status !== 200 || networkRes.redirected) {
+              return;
+            }
+            const ct = networkRes.headers.get('content-type') || '';
+            const expectsNonHtml = /\.(js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff2?|json)$/i.test(url.pathname);
+            if (expectsNonHtml && ct.includes('text/html')) {
+              return;
+            }
+            return cache.put(event.request, networkRes);
+          })
+          .catch(() => {});
+      };
+
+      if (cached) {
+        if (!isImmutableHashedAsset) {
+          event.waitUntil(revalidateAssetInBackground());
+        }
+        return cached;
+      }
+
+      try {
+        const networkRes = await fetch(event.request, { credentials: 'same-origin' });
+        if (networkRes && networkRes.ok && networkRes.status === 200 && !networkRes.redirected) {
+          const ct = networkRes.headers.get('content-type') || '';
+          const expectsNonHtml = /\.(js|mjs|css|png|jpg|jpeg|svg|ico|webp|woff2?|json)$/i.test(url.pathname);
+          if (!(expectsNonHtml && ct.includes('text/html'))) {
+            await cache.put(event.request, networkRes.clone());
+          }
+        }
+        return networkRes;
+      } catch {
+        return new Response('', { status: 504, statusText: 'Offline' });
+      }
+    })()
   );
 });
 

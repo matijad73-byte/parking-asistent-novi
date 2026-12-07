@@ -67,15 +67,38 @@ import {
 } from './utils/notificationHelper';
 
 export default function App() {
-  // App State
-  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
-  const [selectedVehicleId, setSelectedVehicleId] = useState<string>('');
-  const [customCities, setCustomCities] = useState<CityData[]>([]);
-  const [selectedCity, setSelectedCity] = useState<CityData>(REGIONAL_CITIES[0]);
-  const [selectedZone, setSelectedZone] = useState<ParkingZone>(REGIONAL_CITIES[0].zones[1]); // Default to Red / Zone 1
-  const [parkedLocation, setParkedLocation] = useState<ParkedLocation | null>(null);
-  const [activeSession, setActiveSession] = useState<ParkingPaymentSession | null>(null);
-  const [history, setHistory] = useState<ParkingPaymentSession[]>([]);
+  // App State (loaded synchronously from local cache for zero-delay offline startup)
+  const [vehicles, setVehicles] = useState<Vehicle[]>(() => getStoredVehicles());
+  const [selectedVehicleId, setSelectedVehicleId] = useState<string>(() => {
+    const saved = getSelectedVehicleId();
+    const loaded = getStoredVehicles();
+    return saved || (loaded[0]?.id ?? '');
+  });
+  const [customCities, setCustomCities] = useState<CityData[]>(() => getStoredCustomCities());
+  const [selectedCity, setSelectedCity] = useState<CityData>(() => {
+    try {
+      const cachedCoords = localStorage.getItem('parking_last_coords_v1');
+      if (cachedCoords) {
+        const { lat, lng } = JSON.parse(cachedCoords);
+        return findNearestCityAndZone(lat, lng, getStoredCustomCities()).city;
+      }
+    } catch {}
+    return REGIONAL_CITIES[0];
+  });
+  const [selectedZone, setSelectedZone] = useState<ParkingZone>(() => {
+    try {
+      const cachedCoords = localStorage.getItem('parking_last_coords_v1');
+      if (cachedCoords) {
+        const { lat, lng } = JSON.parse(cachedCoords);
+        const res = findNearestCityAndZone(lat, lng, getStoredCustomCities());
+        if (res.zone) return res.zone;
+      }
+    } catch {}
+    return REGIONAL_CITIES[0].zones[1]; // Default to Red / Zone 1
+  });
+  const [parkedLocation, setParkedLocation] = useState<ParkedLocation | null>(() => getStoredParkedLocation());
+  const [activeSession, setActiveSession] = useState<ParkingPaymentSession | null>(() => getStoredActiveSession());
+  const [history, setHistory] = useState<ParkingPaymentSession[]>(() => getStoredHistory());
   const [inAppAlert, setInAppAlert] = useState<{
     type: 'expiring' | 'expired';
     session: ParkingPaymentSession;
@@ -86,10 +109,25 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  // Geolocation
-  const [userCoords, setUserCoords] = useState<{ lat: number; lng: number } | null>(null);
+  // Geolocation (pre-populated from local cache if available so main screen is immediately usable)
+  const [userCoords, setUserCoords] = useState<{ lat: number; lng: number } | null>(() => {
+    try {
+      const cachedCoords = localStorage.getItem('parking_last_coords_v1');
+      if (cachedCoords) return JSON.parse(cachedCoords);
+    } catch {}
+    return null;
+  });
   const [isDetectingLocation, setIsDetectingLocation] = useState(false);
-  const [autoDetectedInfo, setAutoDetectedInfo] = useState<ZoneDetectionResult | null>(null);
+  const [autoDetectedInfo, setAutoDetectedInfo] = useState<ZoneDetectionResult | null>(() => {
+    try {
+      const cachedCoords = localStorage.getItem('parking_last_coords_v1');
+      if (cachedCoords) {
+        const { lat, lng } = JSON.parse(cachedCoords);
+        return findNearestCityAndZone(lat, lng, getStoredCustomCities());
+      }
+    } catch {}
+    return null;
+  });
 
   // Modals state for bottom and top actions
   const [isPlateManagerOpen, setIsPlateManagerOpen] = useState(false);
@@ -120,6 +158,8 @@ export default function App() {
     if (typeof window === 'undefined') return false;
     return (
       window.matchMedia('(display-mode: standalone)').matches ||
+      window.matchMedia('(display-mode: fullscreen)').matches ||
+      window.matchMedia('(display-mode: minimal-ui)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
       document.referrer.includes('android-app://') ||
       localStorage.getItem('parking_app_installed') === 'true'
@@ -279,64 +319,72 @@ export default function App() {
     return () => clearInterval(interval);
   }, [activeSession]);
 
-  // Detect GPS location & automatically match nearest city + exact zone or free parking
+  // Detect GPS location offline-first: resolve immediately from local database, enrich online silently
   const detectUserLocation = () => {
     if (!navigator.geolocation) return;
     setIsDetectingLocation(true);
 
+    const applyDetectionResult = (result: ZoneDetectionResult) => {
+      setSelectedCity(result.city);
+      if (result.zone) {
+        setSelectedZone(result.zone);
+      } else if (result.isOutsidePaidZone) {
+        setSelectedZone(null as any);
+      } else if (result.city.zones.length > 0) {
+        setSelectedZone(result.city.zones[0]);
+      }
+      setAutoDetectedInfo(result);
+    };
+
     navigator.geolocation.getCurrentPosition(
-      async (pos) => {
+      (pos) => {
         const coords = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
         };
         setUserCoords(coords);
-
-        let addressDetails: { streetName?: string; houseNumber?: string; suburbName?: string; fullAddress?: string; cityName?: string } | undefined;
         try {
-          const details = await reverseGeocodeDetails(coords.lat, coords.lng);
-          addressDetails = {
-            streetName: details.streetName,
-            houseNumber: details.houseNumber,
-            suburbName: details.suburbName,
-            fullAddress: details.fullAddress,
-            cityName: details.cityName,
-          };
-        } catch {
-          // ignore network failure
-        }
+          localStorage.setItem('parking_last_coords_v1', JSON.stringify(coords));
+        } catch {}
 
-        // Find nearest city AND detect zone or unzoned area
-        const result = findNearestCityAndZone(coords.lat, coords.lng, customCities, addressDetails);
-        setSelectedCity(result.city);
-        if (result.zone) {
-          setSelectedZone(result.zone);
-        } else if (result.isOutsidePaidZone) {
-          setSelectedZone(null as any);
-        } else if (result.city.zones.length > 0) {
-          setSelectedZone(result.city.zones[0]);
-        }
-        setAutoDetectedInfo(result);
+        // 1. Immediately resolve city & zone from local offline database (zero network wait)
+        const localResult = findNearestCityAndZone(coords.lat, coords.lng, customCities);
+        applyDetectionResult(localResult);
         setIsDetectingLocation(false);
+
+        // 2. If online, silently refine street/house-number zone match in background
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          reverseGeocodeDetails(coords.lat, coords.lng)
+            .then((details) => {
+              const addressDetails = {
+                streetName: details.streetName,
+                houseNumber: details.houseNumber,
+                suburbName: details.suburbName,
+                fullAddress: details.fullAddress,
+                cityName: details.cityName,
+              };
+              const refinedResult = findNearestCityAndZone(coords.lat, coords.lng, customCities, addressDetails);
+              applyDetectionResult(refinedResult);
+            })
+            .catch(() => {
+              // Offline or geocoder unavailable - local result remains active
+            });
+        }
       },
-      async (err) => {
+      (err) => {
         console.warn('Geolocation notice:', err.message);
         setIsDetectingLocation(false);
-        // Default to Belgrade center coordinates if permission denied
-        const defaultCoords = { lat: 44.8186, lng: 20.4572 };
-        setUserCoords(defaultCoords);
-        const result = findNearestCityAndZone(defaultCoords.lat, defaultCoords.lng, customCities);
-        setSelectedCity(result.city);
-        if (result.zone) {
-          setSelectedZone(result.zone);
-        } else if (result.isOutsidePaidZone) {
-          setSelectedZone(null as any);
-        } else if (result.city.zones.length > 0) {
-          setSelectedZone(result.city.zones[0]);
-        }
-        setAutoDetectedInfo(result);
+        // Use last cached coordinates if available, otherwise Belgrade center
+        let fallbackCoords = { lat: 44.8186, lng: 20.4572 };
+        try {
+          const cached = localStorage.getItem('parking_last_coords_v1');
+          if (cached) fallbackCoords = JSON.parse(cached);
+        } catch {}
+        setUserCoords(fallbackCoords);
+        const result = findNearestCityAndZone(fallbackCoords.lat, fallbackCoords.lng, customCities);
+        applyDetectionResult(result);
       },
-      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+      { enableHighAccuracy: true, timeout: 6000, maximumAge: 120000 }
     );
   };
 

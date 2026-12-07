@@ -77,12 +77,20 @@
     <script>
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js')
+          navigator.serviceWorker.register('/sw.js', { scope: '/', updateViaCache: 'none' })
             .then((registration) => {
-              console.log('PWA ServiceWorker registered successfully with scope:', registration.scope);
+              // Check for updates silently in the background without blocking startup or reloading active screen
+              if (navigator.onLine) {
+                const checkBgUpdate = () => registration.update().catch(() => {});
+                if ('requestIdleCallback' in window) {
+                  window.requestIdleCallback(checkBgUpdate, { timeout: 5000 });
+                } else {
+                  setTimeout(checkBgUpdate, 3000);
+                }
+              }
             })
-            .catch((error) => {
-              console.warn('PWA ServiceWorker registration error:', error);
+            .catch(() => {
+              // Silent fallback when launching offline
             });
         });
       }
