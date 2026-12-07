@@ -699,10 +699,189 @@ export const VALJEVO_POPULAR_STREETS = [
   'Hajduk Veljkova',
 ];
 
+export interface ValjevoHouseNumberRule {
+  streetName: string;
+  aliases: string[];
+  defaultZoneId: 'va-1' | 'va-plava';
+  numberRanges: {
+    min?: number;
+    max?: number;
+    parity?: 'odd' | 'even' | 'all';
+    zoneId: 'va-1' | 'va-plava';
+    streetItemId: string;
+    description: string;
+  }[];
+}
+
+/**
+ * Zvanična podela valjevskih ulica po kućnim brojevima između Crvene (I - 9141) i Plave (II - 9142) zone
+ * za ulice koje prolaze kroz obe zone.
+ */
+export const VALJEVO_ZONE_RULES: ValjevoHouseNumberRule[] = [
+  {
+    streetName: 'Karađorđeva ulica',
+    aliases: ['karadjordjeva', 'karadjordjeve', 'karadjordjevoj', 'karadjordjev'],
+    defaultZoneId: 'va-1',
+    numberRanges: [
+      {
+        min: 1,
+        max: 44,
+        parity: 'all',
+        zoneId: 'va-plava',
+        streetItemId: 'va-str-karadjordjeva-sever',
+        description: 'Od Dušanove i Pop Lukine do Vojvode Mišića (Plava zona)',
+      },
+      {
+        min: 45,
+        max: 84,
+        parity: 'all',
+        zoneId: 'va-1',
+        streetItemId: 'va-str-karadjordjeva-centar',
+        description: 'Centralni deo od Vojvode Mišića i Gradskog trga do Sinđelićeve (Crvena zona)',
+      },
+      {
+        min: 85,
+        parity: 'all',
+        zoneId: 'va-plava',
+        streetItemId: 'va-str-karadjordjeva-istok',
+        description: 'Od Sinđelićeve ka Hajduk Veljkovoj, Nušićevoj i Uzun Mirkovoj (Plava zona)',
+      },
+    ],
+  },
+  {
+    streetName: 'Ulica Vojvode Mišića',
+    aliases: ['vojvode misica', 'vojvode misice', 'vojvode misicu', 'vojvode misic'],
+    defaultZoneId: 'va-1',
+    numberRanges: [
+      {
+        min: 1,
+        max: 29,
+        parity: 'all',
+        zoneId: 'va-1',
+        streetItemId: 'va-str-vojvode-misica-centar',
+        description: 'Od pešačke zone / Karađorđeve do ulice Dr Pantića (Crvena zona)',
+      },
+      {
+        min: 30,
+        parity: 'all',
+        zoneId: 'va-plava',
+        streetItemId: 'va-str-vojvode-misica-sever',
+        description: 'Od ulice Dr Pantića ka Železničkoj ulici (Plava zona)',
+      },
+    ],
+  },
+  {
+    streetName: 'Ulica Vuka Karadžića',
+    aliases: ['vuka karadzica', 'vuka karadzice', 'vuk karadzic'],
+    defaultZoneId: 'va-1',
+    numberRanges: [
+      {
+        min: 1,
+        max: 30,
+        parity: 'all',
+        zoneId: 'va-1',
+        streetItemId: 'va-str-vuka-karadzica',
+        description: 'Od Prote Mateje i Karađorđeve do ulice Dr Pantića (Crvena zona)',
+      },
+      {
+        min: 31,
+        parity: 'all',
+        zoneId: 'va-plava',
+        streetItemId: 'va-str-dr-pantica',
+        description: 'Preko ulice Dr Pantića ka Železničkoj / širem centru (Plava zona)',
+      },
+    ],
+  },
+];
+
+const CYR_TO_LAT_MAP: Record<string, string> = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', ђ: 'dj', е: 'e',
+  ж: 'z', з: 'z', и: 'i', ј: 'j', к: 'k', л: 'l', љ: 'lj',
+  м: 'm', н: 'n', њ: 'nj', о: 'o', п: 'p', р: 'r', с: 's',
+  т: 't', ћ: 'c', у: 'u', ф: 'f', х: 'h', ц: 'c', ч: 'c',
+  џ: 'dz', ш: 's',
+  А: 'A', Б: 'B', В: 'V', Г: 'G', Д: 'D', Ђ: 'Dj', Е: 'E',
+  Ж: 'Z', З: 'Z', И: 'I', Ј: 'J', К: 'K', Л: 'L', Љ: 'Lj',
+  М: 'M', Н: 'N', Њ: 'Nj', О: 'O', П: 'P', Р: 'R', С: 'S',
+  Т: 'T', Ћ: 'C', У: 'U', Ф: 'F', Х: 'H', Ц: 'C', Ч: 'C',
+  Џ: 'Dz', Ш: 'S',
+};
+
+function normalizeValjevoText(text: string): string {
+  const latin = (text || '').replace(/[\u0400-\u04FF]/g, (ch) => CYR_TO_LAT_MAP[ch] || ch);
+  return latin
+    .toLowerCase()
+    .replace(/đ/g, 'dj')
+    .replace(/ž/g, 'z')
+    .replace(/č/g, 'c')
+    .replace(/ć/g, 'c')
+    .replace(/š/g, 's')
+    .replace(/\b(ulica|ulice|ulici|ul|broj|br)\b\.?/g, ' ')
+    .replace(/^u\.\s*/g, '')
+    .replace(/[,\.\-\/]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseValjevoStreetAndNumber(
+  input: string,
+  houseNumberHint?: string | number
+): {
+  cleanStreet: string;
+  fullNormalized: string;
+  houseNumber?: number;
+  houseNumberDisplay?: string;
+} {
+  const latinRaw = (input || '').replace(/[\u0400-\u04FF]/g, (ch) => CYR_TO_LAT_MAP[ch] || ch).trim();
+  const fullNormalized = normalizeValjevoText(latinRaw);
+
+  let houseNumber: number | undefined;
+  let houseNumberDisplay: string | undefined;
+
+  if (houseNumberHint !== undefined && houseNumberHint !== null && String(houseNumberHint).trim() !== '') {
+    const hintStr = String(houseNumberHint).trim();
+    const m = hintStr.match(/(\d+)\s*(?:[-\/]\s*)?([a-zA-ZčćžšđČĆŽŠĐ]+)?/);
+    if (m) {
+      const parsed = parseInt(m[1], 10);
+      if (!Number.isNaN(parsed)) {
+        houseNumber = parsed;
+        houseNumberDisplay = m[2] ? `${parsed}${m[2].toLowerCase()}` : `${parsed}`;
+      }
+    }
+  }
+
+  // Strip city/postal suffix before scanning inline house number so "14000 Valjevo" isn't parsed as house number
+  const streetPartOnly = latinRaw
+    .replace(/,\s*(?:\d{5}\s*)?(?:valjevo|srbija|serbia).*$/i, '')
+    .trim();
+
+  if (houseNumber === undefined) {
+    // Match non-ordinal house number (skip e.g. "27." in "27. marta"), supporting "14a", "14-a", "14/2"
+    const m = streetPartOnly.match(/(?:^|\s)(\d+)(?!\.)(?:\s*[-\/]?\s*([a-zA-ZčćžšđČĆŽŠĐ]+))?(?=\s|$|,|;)/);
+    if (m) {
+      const parsed = parseInt(m[1], 10);
+      if (!Number.isNaN(parsed)) {
+        houseNumber = parsed;
+        houseNumberDisplay = m[2] ? `${parsed}${m[2].toLowerCase()}` : `${parsed}`;
+      }
+    }
+  }
+
+  const withoutNumber = streetPartOnly
+    .replace(/(?:^|\s)\d+(?!\.)(?:\s*[-\/]?\s*[a-zA-ZčćžšđČĆŽŠĐ]+)?(?=\s|$|,|;)/g, ' ')
+    .replace(/\(.*\)/g, ' ');
+
+  const cleanStreet = normalizeValjevoText(withoutNumber);
+  return { cleanStreet, fullNormalized, houseNumber, houseNumberDisplay };
+}
+
 /**
  * Pomaže u inteligentnom prepoznavanju ulica u Valjevu prema odluci JKP Vidrak.
  */
-export function matchValjevoStreet(input: string | undefined): {
+export function matchValjevoStreet(
+  input: string | undefined,
+  houseNumberHint?: string | number
+): {
   streetItem: ValjevoStreetItem | null;
   zoneId: 'va-1' | 'va-plava' | 'free';
   zoneName: string;
@@ -710,30 +889,18 @@ export function matchValjevoStreet(input: string | undefined): {
   isFreeArea: boolean;
   reason: string;
   matchedName: string;
+  isBorderZone?: boolean;
 } | null {
   if (!input || input.trim().length < 2) return null;
   const raw = input.trim();
-  const lower = raw.toLowerCase()
-    .replace(/đ/g, 'dj')
-    .replace(/ž/g, 'z')
-    .replace(/č/g, 'c')
-    .replace(/ć/g, 'c')
-    .replace(/š/g, 's')
-    .replace(/ulica\s+/g, '')
-    .replace(/^ul\.\s*/g, '')
-    .replace(/[,\.\-\/]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const { cleanStreet, fullNormalized: lower, houseNumber, houseNumberDisplay } =
+    parseValjevoStreetAndNumber(raw, houseNumberHint);
+  const streetToMatch = cleanStreet.length >= 2 ? cleanStreet : lower;
 
   // 1. Provera eksplicitnih besplatnih naselja i ulica van sistema JKP Vidrak
   for (const freeStreet of VALJEVO_PARKING_JSON.poznate_besplatne_ulice) {
-    const cleanFree = freeStreet
-      .replace(/đ/g, 'dj')
-      .replace(/ž/g, 'z')
-      .replace(/č/g, 'c')
-      .replace(/ć/g, 'c')
-      .replace(/š/g, 's');
-    if (lower.includes(cleanFree)) {
+    const cleanFree = normalizeValjevoText(freeStreet);
+    if (lower.includes(cleanFree) || streetToMatch.includes(cleanFree)) {
       return {
         streetItem: null,
         zoneId: 'free',
@@ -746,9 +913,8 @@ export function matchValjevoStreet(input: string | undefined): {
     }
   }
 
-  // 2. Pretraga u zvaničnim ulicama JKP Vidrak
-  // Sinđelićeva ulica (cela ulica celom dužinom i Sinđelićev blok je isključivo PLAVA ZONA - 9142!)
-  if (lower.includes('sindjelic')) {
+  // 2. Sinđelićeva ulica (cela ulica celom dužinom i Sinđelićev blok je isključivo PLAVA ZONA - 9142!)
+  if (streetToMatch.includes('sindjelic') || lower.includes('sindjelic')) {
     const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-sindjeliceva') || null;
     return {
       streetItem: item,
@@ -761,9 +927,9 @@ export function matchValjevoStreet(input: string | undefined): {
     };
   }
 
-  // Karađorđeva severni segment (Kafe Avantura, Bairska, Suvoborska, Pop Lukina)
+  // 3. Eksplicitne tekstualne oznake deonica (npr. kada korisnik bira deonicu iz liste bez kućnog broja)
   if (
-    lower.includes('karadjordjev') &&
+    streetToMatch.includes('karadjordjev') &&
     (lower.includes('sever') || lower.includes('avantur') || lower.includes('andra savcic') || lower.includes('bair'))
   ) {
     const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-karadjordjeva-sever')!;
@@ -778,9 +944,8 @@ export function matchValjevoStreet(input: string | undefined): {
     };
   }
 
-  // Karađorđeva južni segment (ka Žikici Jovanoviću Špancu i Vladike Nikolaja)
   if (
-    lower.includes('karadjordjev') &&
+    streetToMatch.includes('karadjordjev') &&
     (lower.includes('jug') || lower.includes('spanc') || lower.includes('vladik') || lower.includes('nikolaj'))
   ) {
     const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-karadjordjeva-jug')!;
@@ -795,10 +960,9 @@ export function matchValjevoStreet(input: string | undefined): {
     };
   }
 
-  // Karađorđeva istok (Nušićeva, Uzun Mirkova, park Vide Jocić, Hajduk Veljkova)
   if (
-    lower.includes('karadjordjev') &&
-    (lower.includes('nusic') || lower.includes('uzun mirkov') || lower.includes('vide jocic') || lower.includes('jadar'))
+    streetToMatch.includes('karadjordjev') &&
+    (lower.includes('nusic') || lower.includes('uzun mirkov') || lower.includes('vide jocic') || lower.includes('jadar') || lower.includes('istok') || lower.includes('zapad'))
   ) {
     const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-karadjordjeva-istok')!;
     return {
@@ -812,23 +976,8 @@ export function matchValjevoStreet(input: string | undefined): {
     };
   }
 
-  // Karađorđeva centar (ako nije eksplicitno sever/jug/istok, Karađorđeva u srcu grada je CRVENA ZONA!)
-  if (lower === 'karadjordjeva' || lower === 'karadjordjeve' || lower.includes('karadjordjev centar')) {
-    const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-karadjordjeva-centar')!;
-    return {
-      streetItem: item,
-      zoneId: 'va-1',
-      zoneName: item.zoneName,
-      smsNumber: '9141',
-      isFreeArea: false,
-      reason: `Zvanična ulica JKP Vidrak: ${item.name} (${item.segmentDescription})`,
-      matchedName: item.name,
-    };
-  }
-
-  // Vojvode Mišića sever (od Pantićeve do Železničke)
   if (
-    lower.includes('vojvode misic') &&
+    streetToMatch.includes('vojvode misic') &&
     (lower.includes('zeleznick') || lower.includes('sever') || lower.includes('stanic'))
   ) {
     const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === 'va-str-vojvode-misica-sever')!;
@@ -843,22 +992,68 @@ export function matchValjevoStreet(input: string | undefined): {
     };
   }
 
-  // Proveri sve zvanične ulice iz kataloga
+  // 4. Evaluacija ulica koje prelaze kroz više zona na osnovu tačnog opsega kućnih brojeva (VALJEVO_ZONE_RULES)
+  for (const rule of VALJEVO_ZONE_RULES) {
+    const matchesRuleStreet = rule.aliases.some(
+      (alias) => streetToMatch === alias || streetToMatch.includes(alias) || alias.includes(streetToMatch)
+    );
+    if (!matchesRuleStreet) continue;
+
+    if (houseNumber !== undefined) {
+      for (const range of rule.numberRanges) {
+        const minOk = range.min === undefined || houseNumber >= range.min;
+        const maxOk = range.max === undefined || houseNumber <= range.max;
+        let parityOk = true;
+        if (range.parity === 'odd') parityOk = houseNumber % 2 !== 0;
+        if (range.parity === 'even') parityOk = houseNumber % 2 === 0;
+
+        if (minOk && maxOk && parityOk) {
+          const item = VALJEVO_OFFICIAL_STREETS.find((s) => s.id === range.streetItemId) || null;
+          const zoneId = range.zoneId;
+          const zoneName = zoneId === 'va-1' ? 'Crvena zona (I Zona)' : 'Plava zona (II Zona)';
+          const smsNumber = zoneId === 'va-1' ? '9141' : '9142';
+          const numLabel = houseNumberDisplay || String(houseNumber);
+          return {
+            streetItem: item,
+            zoneId,
+            zoneName: item?.zoneName || zoneName,
+            smsNumber: item?.smsNumber || smsNumber,
+            isFreeArea: false,
+            reason: `Zvanična ulica JKP Vidrak: ${rule.streetName} br. ${numLabel} — ${range.description}`,
+            matchedName: `${rule.streetName} ${numLabel}`,
+            isBorderZone: true,
+          };
+        }
+      }
+    }
+
+    // Ako kućni broj nije poznat, vrati podrazumevanu zonu uz oznaku da ulica prelazi u drugu zonu
+    const defaultItem =
+      VALJEVO_OFFICIAL_STREETS.find(
+        (s) =>
+          s.zoneId === rule.defaultZoneId &&
+          rule.aliases.some((alias) => normalizeValjevoText(s.name).includes(alias))
+      ) || null;
+    const zoneId = rule.defaultZoneId;
+    return {
+      streetItem: defaultItem,
+      zoneId,
+      zoneName: zoneId === 'va-1' ? 'Crvena zona (I Zona)' : 'Plava zona (II Zona)',
+      smsNumber: zoneId === 'va-1' ? '9141' : '9142',
+      isFreeArea: false,
+      reason: `Zvanična ulica JKP Vidrak: ${defaultItem?.name || rule.streetName} (${defaultItem?.segmentDescription || 'proverite kućni broj'})`,
+      matchedName: defaultItem?.name || rule.streetName,
+      isBorderZone: true,
+    };
+  }
+
+  // 5. Proveri sve ostale zvanične ulice iz kataloga koristeći normalizovano ime bez kućnog broja
   for (const street of VALJEVO_OFFICIAL_STREETS) {
-    const sNameClean = street.name.toLowerCase()
-      .replace(/đ/g, 'dj')
-      .replace(/ž/g, 'z')
-      .replace(/č/g, 'c')
-      .replace(/ć/g, 'c')
-      .replace(/š/g, 's')
-      .replace(/ulica\s+/g, '')
-      .replace(/^ul\.\s*/g, '')
-      .replace(/\(.*\)/g, '')
-      .trim();
+    const sNameClean = normalizeValjevoText(street.name.replace(/\(.*\)/g, ''));
+    if (!sNameClean || sNameClean.length < 3) continue;
 
     const parts = sNameClean.split(/\s+/).filter((p) => p.length >= 3);
-    // Tačno poklapanje ili podstring
-    if (lower.includes(sNameClean) || sNameClean.includes(lower)) {
+    if (streetToMatch === sNameClean || streetToMatch.includes(sNameClean) || sNameClean.includes(streetToMatch)) {
       return {
         streetItem: street,
         zoneId: street.zoneId,
@@ -869,11 +1064,10 @@ export function matchValjevoStreet(input: string | undefined): {
         matchedName: street.name,
       };
     }
-    // Poklapanje ključnih reči (npr. "pantićeva", "danilovića", "ljubina")
+
     const matchesAllKeyParts = parts.length > 0 && parts.every((p) => {
-      // Skrati nastavke (npr. -a, -e, -i, -u, -oj, -evoj, -ovoj, -ića, -ić)
-      const stem = p.replace(/(evoj|ovoj|inoj|eva|eve|evi|ova|ove|ovi|ina|ine|ini|ica|icu|ice|ici|ića)$/, '');
-      return lower.includes(stem.length >= 3 ? stem : p);
+      const stem = p.replace(/(evoj|ovoj|inoj|eva|eve|evi|ova|ove|ovi|ina|ine|ini|ica|icu|ice|ici|ic)$/, '');
+      return streetToMatch.includes(stem.length >= 3 ? stem : p);
     });
     if (matchesAllKeyParts) {
       return {
@@ -888,16 +1082,11 @@ export function matchValjevoStreet(input: string | undefined): {
     }
   }
 
-  // Dodatne ključne reči iz VALJEVO_PARKING_JSON
+  // 6. Dodatne ključne reči iz VALJEVO_PARKING_JSON
   for (const zone of VALJEVO_PARKING_JSON.zone) {
     for (const kw of zone.kljucne_reci) {
-      const cleanKw = kw
-        .replace(/đ/g, 'dj')
-        .replace(/ž/g, 'z')
-        .replace(/č/g, 'c')
-        .replace(/ć/g, 'c')
-        .replace(/š/g, 's');
-      if (lower.includes(cleanKw) || cleanKw.includes(lower)) {
+      const cleanKw = normalizeValjevoText(kw);
+      if (cleanKw.length >= 3 && (streetToMatch.includes(cleanKw) || cleanKw.includes(streetToMatch))) {
         const zoneId = zone.zoneId as 'va-1' | 'va-plava';
         return {
           streetItem: null,

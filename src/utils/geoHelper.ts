@@ -27,7 +27,7 @@ export function cyrillicToLatin(text: string): string {
     Т: 'T', Ћ: 'C', У: 'U', Ф: 'F', Х: 'H', Ц: 'C', Ч: 'C',
     Џ: 'Dz', Ш: 'S',
   };
-  return text.replace(/[а-яА-ЯёЁ]/g, (ch) => cyrMap[ch] || ch);
+  return text.replace(/[\u0400-\u04FF]/g, (ch) => cyrMap[ch] || ch);
 }
 
 /**
@@ -42,8 +42,7 @@ export function normalizeStreetSearch(text: string): string {
     .replace(/č/g, 'c')
     .replace(/ć/g, 'c')
     .replace(/š/g, 's')
-    .replace(/ulica\s+/g, '')
-    .replace(/^ul\.\s*/g, '')
+    .replace(/\b(ulica|ulice|ulici|ul)\b\.?/g, ' ')
     .replace(/^u\.\s*/g, '')
     .replace(/[,\.\-\/]/g, ' ')
     .replace(/\s+/g, ' ')
@@ -111,26 +110,36 @@ export function extractStreetAndHouseNumber(
   let houseNumberSuffix: string | undefined = undefined;
 
   if (houseNumberHint !== undefined && houseNumberHint !== null && String(houseNumberHint).trim() !== '') {
-    const numMatch = String(houseNumberHint).match(/\b(\d+)\s*([a-zA-ZčćžšđČĆŽŠĐ])?\b/);
+    const numMatch = String(houseNumberHint).match(/(\d+)\s*(?:[-\/]\s*)?([a-zA-ZčćžšđČĆŽŠĐ]+)?/);
     if (numMatch) {
-      houseNumber = parseInt(numMatch[1], 10);
-      houseNumberSuffix = numMatch[2]?.toLowerCase();
+      const parsed = parseInt(numMatch[1], 10);
+      if (!Number.isNaN(parsed)) {
+        houseNumber = parsed;
+        houseNumberSuffix = numMatch[2]?.toLowerCase();
+      }
     }
   }
 
+  const streetWithoutCity = rawStreet
+    .replace(/,\s*(?:\d{5}\s*)?[a-zA-ZčćžšđČĆŽŠĐ\s]+$/, '') // remove trailing city/postal
+    .trim();
+
   if (houseNumber === undefined) {
-    const numMatch = rawStreet.match(/\b(\d+)\s*([a-zA-ZčćžšđČĆŽŠĐ])?\b/);
+    // Skip ordinal numbers with trailing dot (e.g. "27." in "27. marta"), capture house numbers like "14", "14a", "14/2"
+    const numMatch = streetWithoutCity.match(/(?:^|\s)(\d+)(?!\.)(?:\s*[-\/]?\s*([a-zA-ZčćžšđČĆŽŠĐ]+))?(?=\s|$|,|;)/);
     if (numMatch) {
-      houseNumber = parseInt(numMatch[1], 10);
-      houseNumberSuffix = numMatch[2]?.toLowerCase();
+      const parsed = parseInt(numMatch[1], 10);
+      if (!Number.isNaN(parsed)) {
+        houseNumber = parsed;
+        houseNumberSuffix = numMatch[2]?.toLowerCase();
+      }
     }
   }
 
   const cleanStreet = normalizeStreetSearch(
-    rawStreet
-      .replace(/,\s*[a-z\s]+$/, '') // remove trailing city
-      .replace(/\b\d+([a-zA-ZčćžšđČĆŽŠĐ])?\b/g, '') // remove numbers
-      .replace(/\b(ulica|ulice|ulici|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b/g, '')
+    streetWithoutCity
+      .replace(/(?:^|\s)\d+(?!\.)(?:\s*[-\/]?\s*[a-zA-ZčćžšđČĆŽŠĐ]+)?(?=\s|$|,|;)/g, ' ') // remove non-ordinal house numbers
+      .replace(/\b(ulica|ulice|ulici|ul|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b\.?/g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
   );
@@ -153,7 +162,9 @@ export function resolveAddressWithBorderRules(
   isBorderZone: boolean;
   alternativeZone: ParkingZone | null;
   borderExplanation?: string;
-  confidence: 'high';
+  confidence: 'high' | 'medium';
+  isAmbiguous?: boolean;
+  matchingZones?: ParkingZone[];
 } | null {
   if (!streetOrAddress) return null;
   const { cleanStreet, houseNumber } = extractStreetAndHouseNumber(streetOrAddress, houseNumberHint);
@@ -166,6 +177,7 @@ export function resolveAddressWithBorderRules(
     if (cleanStreet === ruleStreetNorm || cleanStreet.includes(ruleStreetNorm) || ruleStreetNorm.includes(cleanStreet)) {
       let matchedZoneId = rule.defaultZoneId;
       let rangeExplanation = rule.borderExplanation;
+      let rangeMatched = false;
 
       if (rule.numberRanges && houseNumber !== undefined) {
         for (const range of rule.numberRanges) {
@@ -177,6 +189,7 @@ export function resolveAddressWithBorderRules(
 
           if (minOk && maxOk && parityOk) {
             matchedZoneId = range.zoneId;
+            rangeMatched = true;
             if (range.description) {
               rangeExplanation = `${range.description} (${houseNumber}).`;
             }
@@ -190,16 +203,31 @@ export function resolveAddressWithBorderRules(
         ? city.zones.find((z) => z.id === rule.alternativeZoneId) || null
         : null;
 
+      // Collect all possible zones when a split-number street has no house number provided (or no range matched)
+      const rangeZoneIds = rule.numberRanges
+        ? Array.from(new Set(rule.numberRanges.map((r) => r.zoneId)))
+        : [rule.defaultZoneId];
+      const matchingZones = rangeZoneIds
+        .map((id) => city.zones.find((z) => z.id === id))
+        .filter((z): z is ParkingZone => Boolean(z));
+      const isMissingNumberForSplit = Boolean(
+        rule.numberRanges && rule.numberRanges.length > 0 && (houseNumber === undefined || !rangeMatched)
+      );
+
       const numStr = houseNumber ? ` ${houseNumber}` : '';
       return {
         zone: targetZone,
         streetMatched: `${rule.streetName}${numStr}`,
-        isBorderZone: rule.isBorder,
-        alternativeZone: altZone,
-        borderExplanation: rangeExplanation || (rule.isBorder
-          ? `Nalazite se na adresi „${rule.streetName}${numStr}“ (${targetZone.name}). Nalazite se blizu granice sa drugom zonom.`
-          : undefined),
-        confidence: 'high',
+        isBorderZone: rule.isBorder || isMissingNumberForSplit,
+        alternativeZone: altZone || (matchingZones.length > 1 ? matchingZones[1] : null),
+        borderExplanation: isMissingNumberForSplit
+          ? `Ulica „${rule.streetName}“ prelazi kroz više zona (${matchingZones.map((z) => z.name).join(', ')}), a kućni broj nije preciziran. Proverite tablu i izaberite zonu ručno.`
+          : rangeExplanation || (rule.isBorder
+            ? `Nalazite se na adresi „${rule.streetName}${numStr}“ (${targetZone.name}). Nalazite se blizu granice sa drugom zonom.`
+            : undefined),
+        confidence: isMissingNumberForSplit ? 'medium' : 'high',
+        isAmbiguous: isMissingNumberForSplit,
+        matchingZones: isMissingNumberForSplit && matchingZones.length > 1 ? matchingZones : undefined,
       };
     }
   }
@@ -230,8 +258,8 @@ export function detectStreetListZone(
   // 1. STREET NAME RECOGNITION FIRST (The official municipal street list is the primary source of truth!)
   if (norm.length >= 2) {
     if (city.id === 'valjevo') {
-      // 1a. Check with dedicated JKP Vidrak official street matcher
-      const valjevoMatch = matchValjevoStreet(raw);
+      // 1a. Check with dedicated JKP Vidrak official street & house-number matcher
+      const valjevoMatch = matchValjevoStreet(raw, addressDetails?.houseNumber);
       if (valjevoMatch) {
         if (valjevoMatch.isFreeArea) {
           return {
@@ -250,8 +278,9 @@ export function detectStreetListZone(
           city.zones.find((z) => z.id === valjevoMatch.zoneId) ||
           (valjevoMatch.zoneId === 'va-1' ? redZone : blueZone);
         const isBorder =
-          valjevoMatch.matchedName.toLowerCase().includes('karadjordjev') &&
-          (raw.toLowerCase().includes('nusic') || raw.toLowerCase().includes('uzun mirkov') || raw.toLowerCase().includes('jadar'));
+          Boolean(valjevoMatch.isBorderZone) ||
+          (valjevoMatch.matchedName.toLowerCase().includes('karadjordjev') &&
+            (raw.toLowerCase().includes('nusic') || raw.toLowerCase().includes('uzun mirkov') || raw.toLowerCase().includes('jadar')));
         return {
           city,
           zone: targetZone,
@@ -265,7 +294,7 @@ export function detectStreetListZone(
           isBorderZone: isBorder,
           alternativeZone: isBorder ? (targetZone.id === 'va-1' ? blueZone : redZone) : null,
           borderExplanation: isBorder
-            ? 'Nalazite se na delu Karađorđeve ulice gde se zona menja. Proverite dopunsku tablu na saobraćajnom znaku.'
+            ? 'Nalazite se na delu ulice u Valjevu gde se zona menja prema kućnom broju. Proverite dopunsku tablu na saobraćajnom znaku.'
             : undefined,
         };
       }
@@ -274,7 +303,7 @@ export function detectStreetListZone(
       if (raw.includes(',') || raw.includes(';') || raw.includes('-')) {
         const parts = raw.split(/[,;\-]+/);
         for (const p of parts) {
-          const subMatch = matchValjevoStreet(p.trim());
+          const subMatch = matchValjevoStreet(p.trim(), addressDetails?.houseNumber);
           if (subMatch) {
             if (subMatch.isFreeArea) {
               return {
@@ -317,9 +346,87 @@ export function detectStreetListZone(
         address: addressDetails?.fullAddress,
       };
     } else {
-      // For any other street_list city: match against official street lists from the municipal enterprise
-      const streetMatch = findZoneByStreetName(raw, city, addressDetails?.houseNumber);
+      // Non-Valjevo cities: check explicit free-parking suburbs/facilities first
+      if (
+        isKnownFreeParkingArea(addressDetails?.suburbName) ||
+        isKnownFreeParkingArea(addressDetails?.streetName) ||
+        isKnownFreeParkingArea(addressDetails?.fullAddress)
+      ) {
+        const areaName = addressDetails?.suburbName || addressDetails?.streetName || raw;
+        return {
+          city,
+          zone: null,
+          isOutsidePaidZone: true,
+          detectionMethod: 'street_list',
+          reason: `Besplatan parking: ${areaName} nije u sistemu naplate parkinga`,
+          streetName: addressDetails?.streetName || raw,
+          houseNumber: addressDetails?.houseNumber,
+          suburbName: addressDetails?.suburbName,
+          address: addressDetails?.fullAddress,
+        };
+      }
+
+      // Match against official street lists & house-number rules
+      let streetMatch = findZoneByStreetName(raw, city, addressDetails?.houseNumber);
+
+      // Also check subparts from reverse geocode (e.g. "Kneza Miloša 14, Čačak" or "Bulevar Nemanjića, Niš")
+      if (!streetMatch && (raw.includes(',') || raw.includes(';') || raw.includes('-'))) {
+        const parts = raw.split(/[,;\-]+/);
+        for (const p of parts) {
+          const subMatch = findZoneByStreetName(p.trim(), city, addressDetails?.houseNumber);
+          if (subMatch) {
+            streetMatch = subMatch;
+            break;
+          }
+        }
+      }
+
       if (streetMatch) {
+        // If multiple zones match the street name (or a split range has no house number), avoid blindly picking one
+        if (streetMatch.isAmbiguous) {
+          const cityPolygons = ALL_CITY_ZONE_POLYGONS[city.id];
+          if (cityPolygons && cityPolygons.length > 0 && lat && lng && lat > 0 && lng > 0) {
+            const polyMatch = detectZoneByPolygons(lat, lng, cityPolygons, city);
+            const allowedIds = new Set((streetMatch.matchingZones || [streetMatch.zone]).map((z) => z.id));
+            if (polyMatch && !polyMatch.isBorderZone && allowedIds.has(polyMatch.zone.id)) {
+              return {
+                city,
+                zone: polyMatch.zone,
+                isOutsidePaidZone: false,
+                detectionMethod: 'polygon',
+                reason: `Ulica „${streetMatch.streetMatched}“ potvrđena poligonom: ${polyMatch.zone.name}`,
+                streetName: addressDetails?.streetName || raw,
+                houseNumber: addressDetails?.houseNumber,
+                suburbName: addressDetails?.suburbName,
+                address: addressDetails?.fullAddress,
+                streetMatched: streetMatch.streetMatched,
+                isBorderZone: true,
+                alternativeZone: streetMatch.alternativeZone || (polyMatch.zone.id !== streetMatch.zone.id ? streetMatch.zone : null),
+                borderExplanation: streetMatch.borderExplanation,
+              };
+            }
+          }
+
+          const zoneNames = (streetMatch.matchingZones || [streetMatch.zone, streetMatch.alternativeZone].filter(Boolean))
+            .map((z) => z!.name)
+            .join(' / ');
+          return {
+            city,
+            zone: null,
+            isOutsidePaidZone: false,
+            detectionMethod: 'street_list',
+            reason: `Ulica „${streetMatch.streetMatched}“ odgovara više zona (${zoneNames}) — izaberite zonu ručno`,
+            streetName: addressDetails?.streetName || raw,
+            houseNumber: addressDetails?.houseNumber,
+            suburbName: addressDetails?.suburbName,
+            address: addressDetails?.fullAddress,
+            streetMatched: streetMatch.streetMatched,
+            isBorderZone: true,
+            alternativeZone: streetMatch.alternativeZone || streetMatch.zone,
+            borderExplanation: streetMatch.borderExplanation,
+          };
+        }
+
         return {
           city,
           zone: streetMatch.zone,
@@ -328,6 +435,7 @@ export function detectStreetListZone(
           reason: `Ulica na zvaničnom spisku naplate: ${streetMatch.streetMatched} (${streetMatch.zone.name} - ${city.operator || city.name})`,
           streetName: addressDetails?.streetName || raw,
           houseNumber: addressDetails?.houseNumber,
+          suburbName: addressDetails?.suburbName,
           address: addressDetails?.fullAddress,
           streetMatched: streetMatch.streetMatched,
           isBorderZone: streetMatch.isBorderZone,
@@ -335,43 +443,7 @@ export function detectStreetListZone(
           borderExplanation: streetMatch.borderExplanation,
         };
       }
-
-      // Also check subparts from reverse geocode (e.g. "Kneza Miloša 14, Čačak" or "Bulevar Nemanjića, Niš")
-      if (raw.includes(',') || raw.includes(';') || raw.includes('-')) {
-        const parts = raw.split(/[,;\-]+/);
-        for (const p of parts) {
-          const subMatch = findZoneByStreetName(p.trim(), city, addressDetails?.houseNumber);
-          if (subMatch) {
-            return {
-              city,
-              zone: subMatch.zone,
-              isOutsidePaidZone: false,
-              detectionMethod: 'street_list',
-              reason: `Ulica na zvaničnom spisku naplate: ${subMatch.streetMatched} (${subMatch.zone.name} - ${city.operator || city.name})`,
-              streetName: raw,
-              streetMatched: subMatch.streetMatched,
-              isBorderZone: subMatch.isBorderZone,
-              alternativeZone: subMatch.alternativeZone,
-              borderExplanation: subMatch.borderExplanation,
-            };
-          }
-        }
-      }
-
-      // If a street name was detected or entered for ANY city with street_list detection,
-      // and it is NOT on the official list of paid parking streets of the municipal enterprise,
-      // then it is 100% VAN ZONE NAPLATE (Besplatan parking)!
-      // WE DO NOT GUESS OR ESTIMATE BY DISTANCE!
-      return {
-        city,
-        zone: null,
-        isOutsidePaidZone: true,
-        detectionMethod: 'street_list',
-        reason: `Ulica „${raw}“ nije na zvaničnom spisku ulica pod naplatom preduzeća ${city.operator || city.name} (Besplatan parking)`,
-        streetName: addressDetails?.streetName || raw,
-        houseNumber: addressDetails?.houseNumber,
-        address: addressDetails?.fullAddress,
-      };
+      // Street not found in partial list: continue to polygon check (do not assume free parking yet)
     }
   }
 
@@ -408,44 +480,162 @@ export function detectStreetListZone(
     }
   }
 
-  // 3. SPATIAL POLYGON CHECK (Precise GIS bounds)
+  // 3. SPATIAL POLYGON CHECK (Precise GIS bounds for non-Valjevo cities)
   if (lat && lng && lat > 0 && lng > 0 && typeof isPointInPolygon === 'function') {
     // For Valjevo, parking is strictly street-based (no spatial polygons defined by JKP Vidrak)
     const polygonsToCheck = city.id === 'valjevo' ? [] : ALL_CITY_ZONE_POLYGONS[city.id];
     if (polygonsToCheck && polygonsToCheck.length > 0) {
       // Check Red Zone polygon FIRST so central zone takes priority!
+      const polyMatch = detectZoneByPolygons(lat, lng, polygonsToCheck, city);
+      if (polyMatch) {
+        return {
+          city,
+          zone: polyMatch.zone,
+          isOutsidePaidZone: false,
+          detectionMethod: 'polygon',
+          reason: polyMatch.reason,
+          streetName: addressDetails?.streetName || raw || polyMatch.polygonName,
+          houseNumber: addressDetails?.houseNumber,
+          suburbName: addressDetails?.suburbName,
+          address: addressDetails?.fullAddress,
+          streetMatched: polyMatch.polygonName,
+          isBorderZone: polyMatch.isBorderZone,
+          alternativeZone: polyMatch.alternativeZone,
+          borderExplanation: polyMatch.borderExplanation,
+        };
+      }
+
+      // Edge snapping within 45m for boundary coordinates
+      let closestPoly: (typeof polygonsToCheck)[0] | null = null;
+      let minPolyDist = Infinity;
       for (const poly of polygonsToCheck) {
-        if (isPointInPolygon(lat, lng, poly.coordinates)) {
-          const targetZone =
-            city.zones.find((z) => z.id === poly.zoneId || z.code === poly.code) ||
-            (poly.zoneId === 'va-1' ? redZone : blueZone);
+        const d = distanceToPolygonMeters(lat, lng, poly.coordinates);
+        if (d < minPolyDist) {
+          minPolyDist = d;
+          closestPoly = poly;
+        }
+      }
+      if (closestPoly && minPolyDist <= 45) {
+        const targetZone = city.zones.find(
+          (z) => z.id === closestPoly!.zoneId || z.code === closestPoly!.code || z.smsNumber === closestPoly!.smsNumber
+        );
+        if (targetZone) {
           return {
             city,
             zone: targetZone,
             isOutsidePaidZone: false,
             detectionMethod: 'polygon',
-            reason: `Lokacija u zoni naplate: ${poly.name}`,
-            streetName: raw || poly.name,
-            streetMatched: poly.name,
+            reason: `Detektovano u neposrednoj zoni: ${closestPoly.name}`,
+            streetName: addressDetails?.streetName || raw || closestPoly.name,
+            houseNumber: addressDetails?.houseNumber,
+            suburbName: addressDetails?.suburbName,
+            address: addressDetails?.fullAddress,
+            streetMatched: closestPoly.name,
+            isBorderZone: true,
+            borderExplanation: `Nalazite se na granici zone ${targetZone.name}. Proverite tablu na stubu.`,
           };
         }
       }
     }
   }
 
-  // Parking is strictly determined by the official street lists of the municipal enterprise.
-  // We NEVER apply radial/distance estimation: if a street/segment is not in the official list,
-  // it is free parking (van zone naplate).
+  // Valjevo remains strictly free parking when not on JKP Vidrak's official street list / segments.
+  if (city.id === 'valjevo') {
+    return {
+      city,
+      zone: null,
+      isOutsidePaidZone: true,
+      detectionMethod: 'street_list',
+      reason: `Lokacija nije na spisku ulica pod naplatom preduzeća ${city.operator || city.name} (Besplatan parking)`,
+      streetName: addressDetails?.streetName || raw || 'Van zone naplate',
+      houseNumber: addressDetails?.houseNumber,
+      address: addressDetails?.fullAddress,
+    };
+  }
+
+  // For other cities without a matching polygon and no exact street-list match:
+  // Do NOT guarantee free parking from a partial street list; surface uncertainty so user can pick SMS zone manually.
   return {
     city,
     zone: null,
-    isOutsidePaidZone: true,
+    isOutsidePaidZone: false,
     detectionMethod: 'street_list',
-    reason: `Lokacija nije na spisku ulica pod naplatom preduzeća ${city.operator || city.name} (Besplatan parking)`,
-    streetName: addressDetails?.streetName || raw || 'Van zone naplate',
+    reason: raw
+      ? `Ulica „${raw}“ nije na delimičnom spisku ulica za ${city.name}. Proverite znak i ručno izaberite SMS zonu.`
+      : `Za ${city.name} nema automatske potvrde zone na ovoj lokaciji. Proverite znak i ručno izaberite SMS zonu.`,
+    streetName: addressDetails?.streetName || raw || undefined,
     houseNumber: addressDetails?.houseNumber,
+    suburbName: addressDetails?.suburbName,
     address: addressDetails?.fullAddress,
+    isBorderZone: true,
+    borderExplanation: raw
+      ? `Spisak ulica za ${city.name} je delimičan i ulica „${raw}“ nije automatski potvrđena (nema poligona za ovu lokaciju). Proverite saobraćajni znak i izaberite SMS zonu ručno.`
+      : `Lokacija u gradu ${city.name} nije pokrivena potvrđenim poligonom niti spiskom ulica. Proverite saobraćajni znak i izaberite SMS zonu ručno.`,
   };
+}
+
+/**
+ * Searches zone by explicit street list configured in city / JSON schema
+ */
+/**
+ * Parses optional inline house-number or parity range hints inside parenthetical street notes,
+ * e.g. "(brojevi do 25)", "(od 74 do 130)", "(1-44)", "(parni)", "(neparni)".
+ */
+function evaluateStreetPatternHouseRange(
+  streetPattern: string,
+  houseNumber?: number
+): { hasHouseRange: boolean; rangeMatched: boolean | null } {
+  const parenMatch = streetPattern.match(/\(([^)]+)\)/);
+  if (!parenMatch) {
+    return { hasHouseRange: false, rangeMatched: null };
+  }
+  const note = cyrillicToLatin(parenMatch[1]).toLowerCase();
+
+  let min: number | undefined;
+  let max: number | undefined;
+  let parity: 'odd' | 'even' | undefined;
+  let hasHouseRange = false;
+
+  const betweenMatch =
+    note.match(/(?:brojevi\s*)?(?:od\s*)?(\d+)\s*(?:do|-|–)\s*(\d+)/) ||
+    note.match(/\b(\d+)\s*[-–]\s*(\d+)\b/);
+  if (betweenMatch) {
+    min = parseInt(betweenMatch[1], 10);
+    max = parseInt(betweenMatch[2], 10);
+    hasHouseRange = !Number.isNaN(min) && !Number.isNaN(max);
+  } else {
+    const maxOnly = note.match(/(?:brojevi\s*)?(?:do|<=)\s*(\d+)\b/);
+    if (maxOnly) {
+      max = parseInt(maxOnly[1], 10);
+      hasHouseRange = !Number.isNaN(max);
+    }
+    const minOnly = note.match(/(?:(?:brojevi\s*)?od\s*(\d+)\s*(?:nadalje|dalje|\+)|\b(\d+)\+)/);
+    if (minOnly) {
+      min = parseInt(minOnly[1] || minOnly[2], 10);
+      hasHouseRange = !Number.isNaN(min);
+    }
+  }
+
+  if (/\bneparn[iae]\b/.test(note)) {
+    parity = 'odd';
+    hasHouseRange = true;
+  } else if (/\bparn[iae]\b/.test(note)) {
+    parity = 'even';
+    hasHouseRange = true;
+  }
+
+  if (!hasHouseRange) {
+    return { hasHouseRange: false, rangeMatched: null };
+  }
+  if (houseNumber === undefined) {
+    return { hasHouseRange: true, rangeMatched: null };
+  }
+
+  const minOk = min === undefined || houseNumber >= min;
+  const maxOk = max === undefined || houseNumber <= max;
+  const parityOk =
+    parity === undefined || (parity === 'odd' ? houseNumber % 2 !== 0 : houseNumber % 2 === 0);
+  return { hasHouseRange: true, rangeMatched: minOk && maxOk && parityOk };
 }
 
 /**
@@ -462,6 +652,8 @@ export function findZoneByStreetName(
   isBorderZone?: boolean;
   alternativeZone?: ParkingZone | null;
   borderExplanation?: string;
+  isAmbiguous?: boolean;
+  matchingZones?: ParkingZone[];
 } | null {
   if (!streetOrAddress) return null;
 
@@ -471,9 +663,12 @@ export function findZoneByStreetName(
     return borderMatch;
   }
 
-  // 2. Specific Valjevo smart disambiguation using detectStreetListZone with pure textual matching
+  // 2. Specific Valjevo smart disambiguation using detectStreetListZone with pure textual + house-number matching
   if (city.id === 'valjevo') {
-    const res = detectStreetListZone(streetOrAddress, 0, 0, city);
+    const res = detectStreetListZone(streetOrAddress, 0, 0, city, {
+      streetName: streetOrAddress,
+      houseNumber: houseNumberHint !== undefined ? String(houseNumberHint) : undefined,
+    });
     if (res.zone && !res.isOutsidePaidZone) {
       return {
         zone: res.zone,
@@ -487,13 +682,95 @@ export function findZoneByStreetName(
     return null;
   }
 
-  const { cleanStreet, rawStreet } = extractStreetAndHouseNumber(streetOrAddress, houseNumberHint);
+  const { cleanStreet, rawStreet, houseNumber } = extractStreetAndHouseNumber(streetOrAddress, houseNumberHint);
   if (!cleanStreet || cleanStreet.length < 3) return null;
 
   const rawNorm = normalizeStreetSearch(rawStreet);
   const inputTokens = cleanStreet.split(/\s+/).filter((t) => t.length >= 3);
 
+  interface StreetCandidate {
+    zone: ParkingZone;
+    streetMatched: string;
+    confidence: 'high' | 'medium';
+    hasHouseRange: boolean;
+    rangeMatched: boolean | null;
+  }
+
+  const resolveCandidates = (candidates: StreetCandidate[]) => {
+    if (candidates.length === 0) return null;
+
+    // Deduplicate by zone id while preserving explicit range matches first
+    const byZone = new Map<string, StreetCandidate>();
+    for (const c of candidates) {
+      const existing = byZone.get(c.zone.id);
+      if (!existing || (c.rangeMatched === true && existing.rangeMatched !== true)) {
+        byZone.set(c.zone.id, c);
+      }
+    }
+    const unique = Array.from(byZone.values());
+
+    // Filter out entries whose explicit house-number range explicitly disagrees with the detected house number
+    const rangeCompatible = unique.filter((c) => c.rangeMatched !== false);
+    const pool = rangeCompatible.length > 0 ? rangeCompatible : unique;
+
+    // If a house number matched exactly ONE entry's explicit numeric range, prefer that zone (with border notice)
+    const explicitMatches = pool.filter((c) => c.rangeMatched === true);
+    if (explicitMatches.length === 1 && unique.length > 1) {
+      const chosen = explicitMatches[0];
+      const other = unique.find((u) => u.zone.id !== chosen.zone.id)?.zone || null;
+      return {
+        zone: chosen.zone,
+        streetMatched: chosen.streetMatched,
+        confidence: 'high' as const,
+        isBorderZone: true,
+        alternativeZone: other,
+        borderExplanation: `Kućni broj ${houseNumber} odgovara segmentu „${chosen.streetMatched}“ (${chosen.zone.name}). Proverite tablu na granici sa ${other?.name || 'susednom zonom'}.`,
+      };
+    }
+
+    // Multiple zones match this street name without an unambiguous number rule -> surface ambiguity
+    if (pool.length > 1) {
+      const matchingZones = pool.map((p) => p.zone);
+      const zoneNames = matchingZones.map((z) => z.name).join(' / ');
+      const streetLabel = pool[0].streetMatched.split('(')[0].trim();
+      return {
+        zone: pool[0].zone,
+        streetMatched: streetLabel,
+        confidence: 'medium' as const,
+        isBorderZone: true,
+        alternativeZone: matchingZones[1] || null,
+        isAmbiguous: true,
+        matchingZones,
+        borderExplanation: `Ulica „${streetLabel}“ pripada više zona (${zoneNames}). Bez tačnog kućnog broja ili provere table nije moguće automatski odrediti zonu — izaberite zonu ručno.`,
+      };
+    }
+
+    const single = pool[0];
+    // Single zone matched, but the entry has an explicit house-number range and houseNumber wasn't provided (or disagreed)
+    if (single.hasHouseRange && (houseNumber === undefined || single.rangeMatched === false)) {
+      return {
+        zone: single.zone,
+        streetMatched: single.streetMatched,
+        confidence: 'medium' as const,
+        isBorderZone: true,
+        isAmbiguous: true,
+        matchingZones: [single.zone],
+        borderExplanation:
+          houseNumber === undefined
+            ? `Unos „${single.streetMatched}“ zavisi od kućnog broja, koji nije naveden. Proverite tablu na ulici pre slanja SMS poruke.`
+            : `Kućni broj ${houseNumber} ne spada u navedeni opseg za „${single.streetMatched}“ (${single.zone.name}). Proverite tablu na ulici i izaberite zonu ručno.`,
+      };
+    }
+
+    return {
+      zone: single.zone,
+      streetMatched: single.streetMatched,
+      confidence: single.confidence,
+    };
+  };
+
   // 3. Exact street name equality pass across all zones
+  const exactCandidates: StreetCandidate[] = [];
   for (const zone of city.zones) {
     const streetsFromConfig = zone.streets || [];
     const streetsFromMaster = CITY_ZONE_STREETS[city.id]?.[zone.id] || [];
@@ -503,21 +780,27 @@ export function findZoneByStreetName(
       const patternNorm = normalizeStreetSearch(streetPattern);
       const mainStreet = patternNorm.split('(')[0].trim();
       const cleanPattern = mainStreet
-        .replace(/\b(ulica|ulice|ulici|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b/g, '')
+        .replace(/\b(ulica|ulice|ulici|ul|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b\.?/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 
       if (cleanStreet === cleanPattern && cleanPattern.length >= 3) {
-        return {
+        const rangeEval = evaluateStreetPatternHouseRange(streetPattern, houseNumber);
+        exactCandidates.push({
           zone,
           streetMatched: streetPattern,
           confidence: 'high',
-        };
+          hasHouseRange: rangeEval.hasHouseRange,
+          rangeMatched: rangeEval.rangeMatched,
+        });
       }
     }
   }
+  const exactResolved = resolveCandidates(exactCandidates);
+  if (exactResolved) return exactResolved;
 
   // 4. Direct containment pass (cleanPattern inside cleanStreet or vice versa)
+  const containmentCandidates: StreetCandidate[] = [];
   for (const zone of city.zones) {
     const streetsFromConfig = zone.streets || [];
     const streetsFromMaster = CITY_ZONE_STREETS[city.id]?.[zone.id] || [];
@@ -527,30 +810,32 @@ export function findZoneByStreetName(
       const patternNorm = normalizeStreetSearch(streetPattern);
       const mainStreet = patternNorm.split('(')[0].trim();
       const cleanPattern = mainStreet
-        .replace(/\b(ulica|ulice|ulici|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b/g, '')
+        .replace(/\b(ulica|ulice|ulici|ul|bulevar|bulevara|bulevaru|trg|trga|trgu|kej|keja|keju|venac|venca|avenija|cesta|put|prolaz)\b\.?/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 
-      if (cleanPattern.length >= 4 && (cleanStreet.includes(cleanPattern) || cleanPattern.includes(cleanStreet))) {
-        return {
-          zone,
-          streetMatched: streetPattern,
-          confidence: 'high',
-        };
-      }
+      const matched =
+        (cleanPattern.length >= 4 && (cleanStreet.includes(cleanPattern) || cleanPattern.includes(cleanStreet))) ||
+        (mainStreet.length >= 4 && (rawNorm.includes(mainStreet) || mainStreet.includes(rawNorm)));
 
-      if (mainStreet.length >= 4 && (rawNorm.includes(mainStreet) || mainStreet.includes(rawNorm))) {
-        return {
+      if (matched) {
+        const rangeEval = evaluateStreetPatternHouseRange(streetPattern, houseNumber);
+        containmentCandidates.push({
           zone,
           streetMatched: streetPattern,
           confidence: 'high',
-        };
+          hasHouseRange: rangeEval.hasHouseRange,
+          rangeMatched: rangeEval.rangeMatched,
+        });
       }
     }
   }
+  const containmentResolved = resolveCandidates(containmentCandidates);
+  if (containmentResolved) return containmentResolved;
 
   // 5. Significant word token matching fallback
   if (inputTokens.length > 0) {
+    const tokenCandidates: StreetCandidate[] = [];
     for (const zone of city.zones) {
       const streetsFromConfig = zone.streets || [];
       const streetsFromMaster = CITY_ZONE_STREETS[city.id]?.[zone.id] || [];
@@ -563,14 +848,19 @@ export function findZoneByStreetName(
           matchCount >= 2 ||
           (inputTokens.length === 1 && matchCount === 1 && inputTokens[0].length >= 5 && patternNorm.includes(inputTokens[0]))
         ) {
-          return {
+          const rangeEval = evaluateStreetPatternHouseRange(streetPattern, houseNumber);
+          tokenCandidates.push({
             zone,
             streetMatched: streetPattern,
             confidence: 'medium',
-          };
+            hasHouseRange: rangeEval.hasHouseRange,
+            rangeMatched: rangeEval.rangeMatched,
+          });
         }
       }
     }
+    const tokenResolved = resolveCandidates(tokenCandidates);
+    if (tokenResolved) return tokenResolved;
   }
 
   return null;
